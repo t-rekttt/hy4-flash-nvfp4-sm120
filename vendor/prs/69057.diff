@@ -1,0 +1,468 @@
+diff --git a/csrc/hisparse_kernels.cu b/csrc/hisparse_kernels.cu
+index 313de1b423d2..38b99b851c9d 100644
+--- a/csrc/hisparse_kernels.cu
++++ b/csrc/hisparse_kernels.cu
+@@ -445,11 +445,80 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
+   }
+   __syncthreads();
+ 
++  // With valid_counts, each row's valid attention indices are packed to its
++  // front in column order (the triton_convert contract), so the counts can
++  // bound the kernel as topk_length even when the input rows have holes.
++  // Compaction is in place: an iteration reads its own chunks before any
++  // write, and every write lands at or before its source column.
++  const bool pack_attention =
++      valid_counts != nullptr && attention_indices != nullptr;
++  bool any_row_needs_compaction = false;
++  const auto pack_valid_to_front = [&]() {
++    if (!any_row_needs_compaction) return;
++    const int num_chunks = (top_k + kWarpSize - 1) / kWarpSize;
++    const int iters = (num_chunks + NUM_WARPS - 1) / NUM_WARPS;
++    for (int row = first_row; row < end_row; ++row) {
++      int32_t* row_attention =
++          attention_indices + static_cast<int64_t>(row) * attention_row_stride;
++      __syncthreads();
++      // Phase 1 already wrote the count of rows that need no compaction.
++      if (valid_counts[static_cast<int64_t>(row) * valid_count_stride] >= 0) {
++        continue;
++      }
++      for (int i = tid; i < num_chunks + 1; i += blockDim.x) {
++        s_chunk_off[i] = 0;
++      }
++      __syncthreads();
++      int running = 0;
++      for (int iter = 0; iter < iters; ++iter) {
++        const int chunk_idx = warp_id + iter * NUM_WARPS;
++        const bool has_chunk = chunk_idx < num_chunks;
++        const int i = chunk_idx * kWarpSize + lane_id;
++        const int32_t value = has_chunk && i < top_k ? row_attention[i] : -1;
++        const bool valid = value >= 0;
++        int local_off = 0;
++        if (has_chunk) {
++          const unsigned int mask = __ballot_sync(0xFFFFFFFF, valid);
++          local_off = __popc(mask & lanes_before);
++          if (lane_id == 0) s_chunk_off[chunk_idx + 1] = __popc(mask);
++        }
++        __syncthreads();
++        if (warp_id == 0) {
++          running =
++              warp_inclusive_scan(s_chunk_off, lane_id, iter * NUM_WARPS + 1,
++                                  num_chunks + 1, running);
++        }
++        __syncthreads();
++        if (valid) row_attention[s_chunk_off[chunk_idx] + local_off] = value;
++      }
++      __syncthreads();
++      const int count = s_chunk_off[num_chunks];
++      for (int i = count + tid; i < top_k; i += blockDim.x) {
++        row_attention[i] = -1;
++      }
++      if (tid == 0) {
++        valid_counts[static_cast<int64_t>(row) * valid_count_stride] = count;
++      }
++    }
++  };
++
+   // Phase 1: translate every row's request-relative positions in one pass,
+   // resolve resident rows directly, and count the host-backed positions.
+-  // s_chunk_off holds per-row valid counts until phase 2.
++  // Until phase 2, s_chunk_off holds per-row valid counts and, when packing,
++  // s_evict_off holds top_k - (first invalid column). A row needs compaction
++  // iff it has more valid columns than precede its first invalid one.
+   int32_t* s_row_valid = s_chunk_off;
++  int32_t* s_first_invalid = s_evict_off;
+   const int num_positions = (end_row - first_row) * top_k;
++  // With top_k a multiple of the warp size, a warp's positions share a row,
++  // so only the lowest lane among those arriving together records its
++  // column. A partial mask is still correct: max combines.
++  const bool warp_in_one_row = top_k % kWarpSize == 0;
++  const auto record_invalid = [&](const int r, const int col) {
++    if (!warp_in_one_row || lane_id == __ffs(__activemask()) - 1) {
++      atomicMax(&s_first_invalid[r], top_k - col);
++    }
++  };
+   const auto resolve_position = [&](const int position,
+                                     const int32_t token_index) {
+     const int row = first_row + position / top_k;
+@@ -467,8 +536,11 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
+         source_num_blocks, source_block_size, resident_bt_stride,
+         resident_num_reqs, resident_num_blocks, resident_block_size,
+         resident_row);
+-    if (resident_row >= 0 || g >= 0)
++    if (resident_row >= 0 || g >= 0) {
+       atomicAdd(&s_row_valid[row - first_row], 1);
++    } else if (pack_attention) {
++      record_invalid(row - first_row, i);
++    }
+     if (resident_row >= 0) {
+       store_hot_index(row_out, row_attention, i, resident_row, hot_block_size,
+                       attention_block_stride);
+@@ -503,13 +575,24 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
+                        position % top_k]);
+   }
+   __syncthreads();
++  int needs_compaction = 0;
+   for (int row = first_row + tid; row < end_row; row += blockDim.x) {
+-    if (valid_counts != nullptr) {
++    const int r = row - first_row;
++    if (pack_attention) {
++      const bool compact = s_row_valid[r] > top_k - s_first_invalid[r];
++      needs_compaction |= compact;
++      // -1 marks rows that pack_valid_to_front must compact.
++      valid_counts[static_cast<int64_t>(row) * valid_count_stride] =
++          compact ? -1 : s_row_valid[r];
++      s_first_invalid[r] = 0;
++    } else if (valid_counts != nullptr) {
+       valid_counts[static_cast<int64_t>(row) * valid_count_stride] =
+-          s_row_valid[row - first_row];
++          s_row_valid[r];
+     }
+-    s_row_valid[row - first_row] = 0;
++    s_row_valid[r] = 0;
+   }
++  any_row_needs_compaction =
++      pack_attention && __syncthreads_or(needs_compaction) != 0;
+   // Fully resident rows need only request-relative page translation. Avoid
+   // building the table or touching the hot LRU when no row can consult it.
+   const int host_positions = s_counters[3];
+@@ -517,6 +600,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
+     for (int row = first_row + tid; row < end_row; row += blockDim.x) {
+       if (swap_counts != nullptr) swap_counts[row] = 0;
+     }
++    pack_valid_to_front();
+     return;
+   }
+ 
+@@ -833,6 +917,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
+       row_lru[i] = s_lru_out[i - remaining_evictable - total_misses];
+     }
+   }
++  pack_valid_to_front();
+ }
+ 
+ // Prefill staging: copy the planned host rows (miss_mask != 0) into the
+diff --git a/tests/v1/attention/test_sparse_mla_backends.py b/tests/v1/attention/test_sparse_mla_backends.py
+index 397d526777e1..e046258362e3 100644
+--- a/tests/v1/attention/test_sparse_mla_backends.py
++++ b/tests/v1/attention/test_sparse_mla_backends.py
+@@ -3253,6 +3253,62 @@ def test_hisparse_resident_rows_bypass_hot_lru():
+     )
+ 
+ 
++@requires_hisparse_ops
++def test_hisparse_resident_rows_pack_valid_rows_to_front():
++    device = torch.device(DEVICE_TYPE)
++    block_size, row_width = 64, 8
++    cache_handle = _make_hisparse_cache_handle(
++        top_k=4,
++        device_buffer_size=5,
++        max_num_reqs=1,
++        row_width=row_width,
++        block_size=block_size,
++    )
++    raw = cache_handle.runtime.hot.cache.view(torch.int8)
++    resident_table = torch.tensor([[1]], dtype=torch.int32, device=device)
++    resident_slots = torch.tensor([block_size], dtype=torch.int64, device=device)
++    cache_handle.bind_cache(
++        raw,
++        byte_offset=0,
++        block_stride=block_size * row_width * torch.float32.itemsize,
++        num_blocks=2,
++        block_size=block_size,
++        block_table=resident_table,
++        slot_mapping=resident_slots,
++    )
++
++    host = torch.randn(1, block_size, row_width).pin_memory()
++    cache_handle.runtime.bind_source_cache(host)
++    resident_rows = host[0].to(device).add(7)
++    cache_handle.runtime.hot.cache[1].copy_(resident_rows)
++    source_table = torch.tensor([[5]], dtype=torch.int32, device=device)
++    request_ids = torch.zeros(1, dtype=torch.int32, device=device)
++    topk = torch.tensor([[1, -1, 3, 4]], dtype=torch.int32, device=device)
++
++    cache_handle.runtime.begin_forward()
++    indices, valid_counts = cache_handle.swap_in(
++        req_id_per_token=request_ids,
++        block_table=source_table,
++        logical_topk_indices=topk,
++        block_size=block_size,
++        num_valid_rows=_valid_rows(request_ids.numel()),
++        return_valid_counts=True,
++    )
++    torch.accelerator.synchronize()
++
++    torch.testing.assert_close(
++        indices,
++        torch.tensor(
++            [[block_size + 1, block_size + 3, block_size + 4, -1]],
++            dtype=torch.int32,
++            device=device,
++        ),
++    )
++    torch.testing.assert_close(
++        valid_counts, torch.tensor([3], dtype=torch.int32, device=device)
++    )
++
++
+ @requires_hisparse_ops
+ @pytest.mark.parametrize(
+     ("row_width", "kv_dtype"),
+@@ -3330,6 +3386,149 @@ def test_hisparse_swap_in_preserves_rows_across_eviction(row_width, kv_dtype):
+     assert hits + misses == 5 * valid_rows_per_step
+ 
+ 
++@requires_hisparse_ops
++@pytest.mark.parametrize(
++    ("top_k", "request_of_row"),
++    [(128, [0, 1]), (1100, [0, 0, 1])],
++)
++def test_hisparse_swap_in_packs_valid_rows_to_front(top_k, request_of_row):
++    device = torch.device(DEVICE_TYPE)
++    block_size, row_width, num_reqs = 64, 64, 2
++    num_rows = len(request_of_row)
++    blocks_per_req = cdiv(top_k + num_rows, block_size)
++    kv_pool = torch.randn(
++        num_reqs * blocks_per_req + 1, block_size, row_width
++    ).pin_memory()
++    flat_pool = kv_pool.reshape(-1, row_width)
++    runtime = _make_hisparse_runtime(
++        top_k=top_k,
++        device_buffer_size=2 * top_k,
++        max_num_reqs=num_reqs,
++        row_width=row_width,
++        max_swap_rows=num_rows,
++    )
++    runtime.bind_source_cache(kv_pool)
++    cache = HiSparseCacheHandle(runtime)
++    cache.all_context_pages_resident = False
++
++    block_table = torch.arange(
++        1, num_reqs * blocks_per_req + 1, dtype=torch.int32, device=device
++    ).view(num_reqs, blocks_per_req)
++    # A null block leaves holes that only page translation can detect; the
++    # last row of the multi-row case has no others.
++    block_table[1, 1] = 0
++    req_ids = torch.tensor(request_of_row, dtype=torch.int32, device=device)
++    cols = torch.arange(top_k, dtype=torch.int32, device=device)
++    topk = torch.stack([cols + row for row in range(num_rows)])
++    holes = torch.stack(
++        [cols % 3 == 0, (cols == 7) | (cols >= top_k * 9 // 10), cols < 0]
++    )[:num_rows]
++    topk.masked_fill_(holes, -1)
++
++    cache.runtime.begin_forward()
++    indices, valid_counts = cache.swap_in(
++        req_id_per_token=req_ids,
++        block_table=block_table,
++        logical_topk_indices=topk.clone(),
++        block_size=block_size,
++        num_valid_rows=_valid_rows(num_rows),
++        return_valid_counts=True,
++    )
++    torch.accelerator.synchronize()
++
++    global_ref = _triton_convert_reference_impl(
++        req_ids, block_table, topk, block_size, top_k
++    )
++    null_block = (
++        block_table[req_ids.long()[:, None], topk.clamp(min=0) // block_size] == 0
++    )
++    global_ref = global_ref.masked_fill(null_block, -1).cpu()
++    assert isinstance(indices, torch.Tensor)
++    attention_rows = cache.runtime.hot.attention_cache.reshape(-1, row_width)
++    for row in range(num_rows):
++        expected = global_ref[row][global_ref[row] >= 0]
++        count = expected.numel()
++        assert valid_counts[row].item() == count
++        packed = indices[row, :count]
++        assert bool((packed >= 0).all())
++        assert bool((indices[row, count:] == -1).all())
++        torch.testing.assert_close(
++            attention_rows[packed.to(torch.long)].cpu(),
++            flat_pool[expected.to(torch.long)],
++            rtol=0,
++            atol=0,
++        )
++
++
++@requires_hisparse_ops
++def test_hisparse_kv_sharing_reader_with_wider_topk_uses_owner_hot_rows():
++    """A KV-sharing reader may select more rows than its target (HY4 DFly)."""
++    device = torch.device(DEVICE_TYPE)
++    block_size, row_width, num_blocks = 64, 64, 16
++    kv_pool = torch.randn(num_blocks + 1, block_size, row_width).pin_memory()
++    owner = _make_hisparse_runtime(
++        top_k=128, device_buffer_size=256, max_num_reqs=1, row_width=row_width
++    )
++    owner.bind_source_cache(kv_pool)
++    reader = HiSparseRuntime(
++        config=ResolvedHiSparseConfig(
++            top_k=192, device_buffer_size=384, max_union_rows=192
++        ),
++        max_num_reqs=1,
++        row_width=row_width,
++        kv_dtype=torch.float32,
++        device=DEVICE_TYPE,
++    )
++    reader.bind_hot_cache(
++        owner.hot_backing,
++        byte_offset=0,
++        block_stride=block_size * row_width * torch.float32.itemsize,
++        num_blocks=owner.hot.cache.shape[0],
++        block_size=block_size,
++        block_table=owner.hot_block_table,
++        owner=owner,
++    )
++    reader.bind_source_cache(kv_pool)
++    reader.request_state_indices = owner.request_state_indices
++
++    source_table = torch.arange(
++        1, num_blocks + 1, dtype=torch.int32, device=device
++    ).view(1, -1)
++    req_ids = torch.zeros(1, dtype=torch.int32, device=device)
++    topk = torch.arange(0, 192 * 5, 5, dtype=torch.int32, device=device).view(1, -1)
++
++    def swap_in(runtime: HiSparseRuntime, indices: torch.Tensor) -> torch.Tensor:
++        cache = HiSparseCacheHandle(runtime)
++        cache.all_context_pages_resident = False
++        runtime.begin_forward()
++        hot_indices = cache.swap_in(
++            req_id_per_token=req_ids,
++            block_table=source_table,
++            logical_topk_indices=indices.clone(),
++            block_size=block_size,
++            num_valid_rows=_valid_rows(1),
++        )
++        torch.accelerator.synchronize()
++        expected = kv_pool.view(-1, row_width)[
++            _triton_convert_reference_impl(
++                req_ids, source_table, indices, block_size, indices.shape[1]
++            )
++            .cpu()
++            .long()
++        ]
++        gathered = runtime.hot.attention_cache.reshape(-1, row_width)[
++            hot_indices.long()
++        ].cpu()
++        torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
++        return hot_indices
++
++    swap_in(reader, topk)
++    hits_before, _ = owner.index_group.swap_stats.tolist()
++    swap_in(owner, topk[:, :128])
++    hits, _ = owner.index_group.swap_stats.tolist()
++    assert hits - hits_before == 128
++
++
+ @requires_hisparse_ops
+ @pytest.mark.parametrize(
+     "num_rows,row_bytes,padded",
+diff --git a/vllm/models/hy_v4/nvidia/dfly_speculator.py b/vllm/models/hy_v4/nvidia/dfly_speculator.py
+index c255d91a3fd6..2af3ec60a89b 100644
+--- a/vllm/models/hy_v4/nvidia/dfly_speculator.py
++++ b/vllm/models/hy_v4/nvidia/dfly_speculator.py
+@@ -14,7 +14,6 @@
+ from vllm.model_executor.model_loader.utils import get_draft_load_config
+ from vllm.utils.math_utils import cdiv
+ from vllm.v1.attention.backend import AttentionCGSupport
+-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+ from vllm.v1.worker.gpu.block_table import BlockTables
+@@ -116,11 +115,14 @@ def __init__(self, vllm_config: VllmConfig, device: torch.device):
+                 "omit speculative_config.kv_cache_dtype to inherit the target"
+             )
+         kv_transfer = vllm_config.kv_transfer_config
+-        if (
+-            kv_transfer is not None
+-            and kv_transfer.kv_connector != "DecodeBenchConnector"
++        if kv_transfer is not None and kv_transfer.kv_connector not in (
++            "DecodeBenchConnector",
++            "HiSparseConnector",
+         ):
+-            raise ValueError("DFly does not support PD disaggregation")
++            raise ValueError(
++                "DFly supports only the DecodeBenchConnector and HiSparseConnector "
++                "KV connectors"
++            )
+         if (
+             vllm_config.lora_config is not None
+             or vllm_config.parallel_config.use_ubatching
+@@ -171,7 +173,6 @@ def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.cudagraph_manager: CudaGraphManager | None = None
+         self.reuse: HYV4DFlyTargetReuse | None = None
+         self._storage_validated = False
+-        self._slot_mappings: torch.Tensor | None = None
+ 
+     def load_draft_model(
+         self, target_model: nn.Module, target_attn_layer_names: set[str]
+@@ -255,12 +256,6 @@ def set_attn(
+         assert self.reuse is not None
+         self.reuse.validate_groups(kv_cache_config)
+         self._storage_validated = False
+-        self._slot_mappings = torch.full(
+-            (len(kv_cache_config.kv_cache_groups), self.max_num_tokens),
+-            PAD_SLOT_ID,
+-            dtype=torch.int64,
+-            device=self.device,
+-        )
+ 
+     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+         query_width = self.num_query_per_req
+@@ -416,11 +411,12 @@ def _prepare_query(
+             padded_batch=padded_batch,
+         )
+         if write_slots:
+-            assert self._slot_mappings is not None
+-            for gid, groups in enumerate(self.attn_groups):
+-                if groups:
++            # HiSparse writes draft KV through the resident group's slot
++            # mapping, a group that holds no draft attention layers.
++            for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
++                if group.uses_slot_mapping:
+                     write_dfly_query_slots(
+-                        self._slot_mappings[gid],
++                        self.block_tables.slot_mappings[gid],
+                         self.input_buffers.positions,
+                         self.active_requests,
+                         self.block_tables.input_block_tables[gid],
+@@ -457,7 +453,6 @@ def _sample_step(self, step: int, hidden: torch.Tensor) -> torch.Tensor:
+     def _query_attention_state(
+         self, desc: BatchExecutionDescriptor, seq_lens_cpu_upper_bound: torch.Tensor
+     ) -> tuple[dict[str, Any] | None, dict[str, torch.Tensor]]:
+-        assert self._slot_mappings is not None
+         count = desc.num_tokens
+         batch = count // self.num_query_per_req
+         metadata = self._build_attn_metadata(
+@@ -467,10 +462,10 @@ def _query_attention_state(
+             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+             step=self.num_query_per_req,
+             causal=True,
+-            slot_mappings=self._slot_mappings[:, :count],
++            slot_mappings=self.block_tables.slot_mappings[:, :count],
+         )
+         slots = build_slot_mappings_by_layer(
+-            self._slot_mappings[:, :count], self.kv_cache_config
++            self.block_tables.slot_mappings[:, :count], self.kv_cache_config
+         )
+         return metadata, slots
+ 
+diff --git a/vllm/v1/hisparse/runtime.py b/vllm/v1/hisparse/runtime.py
+index 1377f38b7376..212ff6212c92 100644
+--- a/vllm/v1/hisparse/runtime.py
++++ b/vllm/v1/hisparse/runtime.py
+@@ -738,6 +738,13 @@ def bind_hot_cache(
+         """
+         if owner is not None:
+             assert self.is_group_leader and not self.index_group.followers
++            if self.max_union_rows > owner.region_stride:
++                raise ValueError(
++                    "HiSparse KV-sharing layer selects up to "
++                    f"{self.max_union_rows} rows per request, more than its "
++                    f"target's device_buffer_size={owner.region_stride}."
++                )
++            self.region_stride = owner.region_stride
+             group, owner_group = self.index_group, owner.index_group
+             group.device_global_indices = owner_group.device_global_indices
+             group.lru_slots = owner_group.lru_slots

@@ -1,0 +1,96 @@
+diff --git a/docs/features/quantization/modelopt.md b/docs/features/quantization/modelopt.md
+index 220d75f46a43..1befa78c8935 100644
+--- a/docs/features/quantization/modelopt.md
++++ b/docs/features/quantization/modelopt.md
+@@ -48,9 +48,11 @@ module prefix and decoder layer indices before constructing quantized layers.
+     and logs a warning; this may reduce throughput for compute-heavy
+     workloads. Use `--linear-backend` to override the automatic selection
+     (this replaces the deprecated `VLLM_NVFP4_GEMM_BACKEND` environment
+-    variable). Values relevant to NVFP4 include `cutlass`,
+-    `flashinfer_cutlass`, `flashinfer_cutedsl`, `flashinfer_trtllm`,
+-    `flashinfer_cudnn`, and `marlin`; see `KernelConfig` on the
++    variable). On SM120, automatic selection prefers FlashInfer's b12x kernel
++    over FlashInfer CUTLASS. Values relevant to NVFP4 include
++    `cutlass`, `flashinfer_cutlass`, `flashinfer_cutedsl`,
++    `flashinfer_trtllm`, `flashinfer_cudnn`, `flashinfer_b12x`, and
++    `marlin`; see `KernelConfig` on the
+     [Engine Arguments](../../configuration/engine_args.md) page and shown by
+     `vllm serve --help=KernelConfig`.
+ 
+diff --git a/tests/kernels/quantization/test_nvfp4_kernel_selection.py b/tests/kernels/quantization/test_nvfp4_kernel_selection.py
+index ba069dbad176..ebd33a77a39e 100644
+--- a/tests/kernels/quantization/test_nvfp4_kernel_selection.py
++++ b/tests/kernels/quantization/test_nvfp4_kernel_selection.py
+@@ -10,6 +10,7 @@
+     FlashInferB12xNvFp4LinearKernel,
+     FlashInferCuteDslNvFp4W4A16LinearKernel,
+     FlashInferCutlassNvFp4LinearKernel,
++    _prioritize_b12x_nvfp4,
+ )
+ from vllm.platforms.interface import PlatformEnum
+ 
+@@ -30,3 +31,17 @@ def test_w4a16_kernel_does_not_precede_w4a4_kernels(w4a4_kernel):
+         f"{w4a4_kernel.__name__} must be preferred over "
+         f"{FlashInferCuteDslNvFp4W4A16LinearKernel.__name__}"
+     )
++
++
++@pytest.mark.parametrize(
++    ("compute_capability", "b12x_first"),
++    [(120, True), (121, False), (100, False), (90, False)],
++)
++def test_b12x_precedes_flashinfer_cutlass_on_sm120_only(compute_capability, b12x_first):
++    candidates = _POSSIBLE_NVFP4_KERNELS[PlatformEnum.CUDA]
++    ordered = _prioritize_b12x_nvfp4(candidates, compute_capability)
++    assert (
++        ordered.index(FlashInferB12xNvFp4LinearKernel)
++        < ordered.index(FlashInferCutlassNvFp4LinearKernel)
++    ) == b12x_first
++    assert sorted(map(id, ordered)) == sorted(map(id, candidates))
+diff --git a/vllm/model_executor/kernels/linear/__init__.py b/vllm/model_executor/kernels/linear/__init__.py
+index b35ca2ae9be3..e4bbb6e220e9 100644
+--- a/vllm/model_executor/kernels/linear/__init__.py
++++ b/vllm/model_executor/kernels/linear/__init__.py
+@@ -1205,6 +1205,33 @@ def init_wfp8_a16_linear_kernel(
+     )
+ 
+ 
++def _prioritize_b12x_nvfp4(
++    kernels: list[type[NvFp4LinearKernel]], compute_capability: int | None = None
++) -> list[type[NvFp4LinearKernel]]:
++    """Move FlashInfer b12x directly ahead of FlashInfer CUTLASS on SM120 only.
++
++    SM121 is excluded: b12x was slower than FlashInfer CUTLASS for prefill there.
++    A missing compute capability uses the current device. The input list is not
++    modified.
++    """
++    if compute_capability is None:
++        capability = current_platform.get_device_capability()
++        compute_capability = capability.to_int() if capability is not None else None
++    if (
++        compute_capability != 120
++        or FlashInferB12xNvFp4LinearKernel not in kernels
++        or FlashInferCutlassNvFp4LinearKernel not in kernels
++    ):
++        return kernels
++    kernels = kernels.copy()
++    kernels.remove(FlashInferB12xNvFp4LinearKernel)
++    kernels.insert(
++        kernels.index(FlashInferCutlassNvFp4LinearKernel),
++        FlashInferB12xNvFp4LinearKernel,
++    )
++    return kernels
++
++
+ def init_nvfp4_linear_kernel(use_a16: bool = False) -> NvFp4LinearKernel:
+     """Select and instantiate the best NVFP4 linear kernel for the
+     current platform."""
+@@ -1271,7 +1298,7 @@ def init_nvfp4_linear_kernel(use_a16: bool = False) -> NvFp4LinearKernel:
+ 
+     # Auto-select from registry (or --linear-backend filtered).
+     platform = current_platform._enum
+-    possible = list(_POSSIBLE_NVFP4_KERNELS.get(platform, []))
++    possible = _prioritize_b12x_nvfp4(list(_POSSIBLE_NVFP4_KERNELS.get(platform, [])))
+     if use_a16:
+         possible = [kernel for kernel in possible if kernel in a16_kernels]
+ 

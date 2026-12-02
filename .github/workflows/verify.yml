@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+name: verify
+
+on: [push, pull_request]
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify patch integrity and script syntax
+        run: python verify.py
+      - name: Compilation config off-switch
+        run: |
+          unset COMPILATION_CONFIG
+          CC=${COMPILATION_CONFIG-'{"pass_config":{"enable_qk_norm_rope_fusion":true}}'}
+          [[ -n $CC && $CC != off ]]
+          export COMPILATION_CONFIG=off
+          CC=${COMPILATION_CONFIG-'{"pass_config":{"enable_qk_norm_rope_fusion":true}}'}
+          [[ -z $CC || $CC == off ]]
+      - name: SWA trim CPU regression tests
+        run: PYTHONPATH=vendor/hts/patches python -m unittest discover -s tests -p 'test_*.py' -v

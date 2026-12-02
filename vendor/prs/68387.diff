@@ -1,0 +1,537 @@
+diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
+index 91e482829a0d..248c3b28db0b 100644
+--- a/.buildkite/test_areas/models_basic.yaml
++++ b/.buildkite/test_areas/models_basic.yaml
+@@ -97,6 +97,7 @@ steps:
+   - tests/models/test_muse_spark_rocm_drafter.py
+   - tests/models/hy_v4/test_dfly_config.py
+   - tests/models/hy_v4/test_hy_v4_mrope.py
++  - tests/models/hy_v4_flash/
+   commands:
+     - >-
+       pytest -v -s
+@@ -123,6 +124,8 @@ steps:
+       models/test_muse_spark_rocm_drafter.py
+       models/hy_v4/test_dfly_config.py
+       models/hy_v4/test_hy_v4_mrope.py
++      models/hy_v4_flash/test_sm120_sink.py
++      models/hy_v4_flash/test_sm120_sink_gpu.py
+   mirror:
+     amd:
+       label: ":amd: (MI355) Basic Models (Other)"
+diff --git a/docs/features/speculative_decoding/dfly.md b/docs/features/speculative_decoding/dfly.md
+index cd6cd09a446c..33f151f4f667 100644
+--- a/docs/features/speculative_decoding/dfly.md
++++ b/docs/features/speculative_decoding/dfly.md
+@@ -29,8 +29,9 @@ vllm serve tencent/Hy4-flash-FP8 \
+   quantization, native block FP8 checkpoints, or compressed-tensors checkpoints
+   without a KV cache scheme or transforms. HY4 targets can use any layer scheme
+   the model supports, such as NVFP4 experts. HY4 Flash targets are limited to
+-  W8A8 FP8 (128×128 weight blocks, dynamic group-128 activations) and weight-only
+-  MXFP4 (group-32). The shared embedding and LM head must be BF16.
++  W8A8 FP8 (128×128 weight blocks, dynamic group-128 activations), weight-only
++  MXFP4 (group-32) and ModelOpt NVFP4 experts (`modelopt_fp4`). The shared
++  embedding and LM head must be BF16.
+ - Draft layers in BF16 or W8A8 FP8 with 128×128 weight blocks and dynamic
+   activations, independent of the target's scheme.
+ - Matching target and draft KV cache dtype: BF16 (`auto` or `bfloat16`)
+diff --git a/docs/models/supported_models.md b/docs/models/supported_models.md
+index e28b72725be8..59a6152fc680 100644
+--- a/docs/models/supported_models.md
++++ b/docs/models/supported_models.md
+@@ -683,6 +683,10 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
+     Flash checkpoints use `HYV4FlashForConditionalGeneration`, which vLLM maps
+     to `HYV4FlashVLForConditionalGeneration`.
+ 
++    On compute capability 12 (RTX 50, RTX PRO Blackwell, DGX Spark), attention
++    runs through FlashInfer's SM120 sparse MLA kernels with the `fp8_ds_mla` KV
++    cache. Expert weights may be blockwise FP8, MXFP4 or ModelOpt NVFP4.
++
+ On ROCm, Unlimited-OCR-2 DASH defaults to `ROCM_AITER_FA` and uses AITER CK
+ varlen attention; the vision encoder also defaults to `ROCM_AITER_FA`.
+ Select the DASH path explicitly with
+diff --git a/tests/models/hy_v4_flash/test_sm120_sink.py b/tests/models/hy_v4_flash/test_sm120_sink.py
+new file mode 100644
+index 000000000000..cd809d705247
+--- /dev/null
++++ b/tests/models/hy_v4_flash/test_sm120_sink.py
+@@ -0,0 +1,84 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""HY4 Flash on compute capability 12: sink forwarding and NVFP4 expert names."""
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.models.hy_v4_flash.common.model import _EXPERT_WEIGHT, HYV4FlashModelMixin
++from vllm.models.hy_v4_flash.nvidia.sm120 import (
++    FlashSM120Impl,
++    FlashSM120SparseBackend,
++    FlashSM120SWABackend,
++)
++from vllm.platforms import current_platform
++
++pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
++
++
++def test_sm120_flash_backends_apply_sinks_under_the_shared_name() -> None:
++    # The shared name keeps the fp8_ds_mla KV layout selection.
++    assert FlashSM120SparseBackend.get_name() == "FLASHINFER_MLA_SPARSE_SM120"
++    assert FlashSM120SparseBackend.supports_sink()
++    assert FlashSM120SparseBackend.get_impl_cls() is FlashSM120Impl
++    assert FlashSM120SWABackend.supports_sink()
++    assert FlashSM120SWABackend.supports_sliding_window()
++
++
++@pytest.mark.parametrize(
++    ("name", "expert", "projection", "suffix"),
++    [
++        ("layers.1.mlp.experts.7.gate_proj.weight", "7", "gate_proj", ".weight"),
++        (
++            "layers.1.mlp.experts.7.up_proj.weight_scale_2",
++            "7",
++            "up_proj",
++            ".weight_scale_2",
++        ),
++        (
++            "layers.1.mlp.experts.7.down_proj.input_scale",
++            "7",
++            "down_proj",
++            ".input_scale",
++        ),
++        (
++            "layers.1.mlp.experts.gate_up_proj_scale_inv",
++            None,
++            "gate_up_proj",
++            "_scale_inv",
++        ),
++    ],
++)
++def test_expert_weight_names_cover_modelopt_nvfp4(
++    name: str, expert: str | None, projection: str, suffix: str
++) -> None:
++    match = _EXPERT_WEIGHT.fullmatch(name)
++    assert match is not None
++    assert match.groups()[1:] == (expert, projection, suffix)
++
++
++def _verify_input_scales(experts: list[int], use_global_sf: bool) -> None:
++    """Expert parallel with this rank owning experts 0 and 1 of 4."""
++    moe = SimpleNamespace(
++        expert_map_manager=SimpleNamespace(expert_map=torch.tensor([0, 1, -1, -1])),
++        quant_method=SimpleNamespace(use_global_sf=use_global_sf),
++    )
++    model = SimpleNamespace(
++        config=SimpleNamespace(engram_layer_ids=None, num_experts=4),
++        loaded_parts={
++            "layers.1.mlp.experts.w13_input_scale": {
++                (i, s) for i in experts for s in ("w1", "w3")
++            }
++        },
++        get_submodule=lambda name: moe,
++    )
++    HYV4FlashModelMixin.verify_loaded_parts(model)
++
++
++def test_global_input_scales_need_every_expert() -> None:
++    _verify_input_scales([0, 1, 2, 3], use_global_sf=True)
++    _verify_input_scales([0, 1], use_global_sf=False)
++    with pytest.raises(ValueError, match="Incomplete Flash checkpoint shards"):
++        _verify_input_scales([0, 1], use_global_sf=True)
+diff --git a/tests/models/hy_v4_flash/test_sm120_sink_gpu.py b/tests/models/hy_v4_flash/test_sm120_sink_gpu.py
+new file mode 100644
+index 000000000000..89fd81d554c9
+--- /dev/null
++++ b/tests/models/hy_v4_flash/test_sm120_sink_gpu.py
+@@ -0,0 +1,127 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""FlashSM120Impl's sparse MLA decode on the GPU against a softmax-with-sink reference.
++
++Contributed by hclsys in #68387; it fails when the learnable sink is dropped.
++"""
++
++import itertools
++
++import pytest
++import torch
++
++from vllm.config import CacheConfig
++from vllm.model_executor.layers.attention.mla_attention import MLAAttention
++from vllm.model_executor.layers.linear import ColumnParallelLinear
++from vllm.models.hy_v4_flash.nvidia.sm120 import (
++    FlashSM120Impl,
++    FlashSM120SparseBackend,
++)
++from vllm.platforms import current_platform
++
++pytestmark = pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
++
++
++def _pack_fp8_ds_mla(kv: torch.Tensor) -> torch.Tensor:
++    """bf16 [n, 576] -> 656-byte rows.
++
++    512 fp8 values (4 tiles of 128), 4 pow2 fp32 scales, then 64 bf16 rope values.
++    """
++    n = kv.shape[0]
++    rows = torch.zeros(n, 656, dtype=torch.uint8, device=kv.device)
++    for t in range(4):
++        tile = kv[:, t * 128 : (t + 1) * 128].float()
++        amax = tile.abs().amax(-1).clamp(min=1e-4)
++        scale = torch.pow(2, (amax / 448.0).log2().ceil())
++        fp8 = (tile / scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
++        rows[:, t * 128 : (t + 1) * 128] = fp8.view(torch.uint8)
++        rows[:, 512 + t * 4 : 516 + t * 4] = scale.view(torch.uint8).view(n, 4)
++    rows[:, 528:] = kv[:, 512:].contiguous().view(torch.uint8).view(n, 128)
++    return rows
++
++
++def _unpack_fp8_ds_mla(rows: torch.Tensor) -> torch.Tensor:
++    n = rows.shape[0]
++    out = torch.empty(n, 576, dtype=torch.float32, device=rows.device)
++    for t in range(4):
++        fp8 = rows[:, t * 128 : (t + 1) * 128].contiguous().view(torch.float8_e4m3fn)
++        scale = rows[:, 512 + t * 4 : 516 + t * 4].contiguous().view(torch.float32)
++        out[:, t * 128 : (t + 1) * 128] = fp8.float() * scale
++    out[:, 512:] = rows[:, 528:].contiguous().view(torch.bfloat16).float()
++    return out
++
++
++def _sm120_impl(
++    heads: int, topk: int, sinks: torch.Tensor, prefix: str
++) -> FlashSM120Impl:
++    """The impl a Hy4-flash sparse layer builds, with Hy4-flash's MLA dimensions."""
++    nope, rope, v_dim, kv_lora_rank = 192, 64, 256, 512
++    layer = MLAAttention(
++        num_heads=heads,
++        scale=(kv_lora_rank + rope) ** -0.5,
++        qk_nope_head_dim=nope,
++        qk_rope_head_dim=rope,
++        v_head_dim=v_dim,
++        q_lora_rank=None,
++        kv_lora_rank=kv_lora_rank,
++        kv_b_proj=ColumnParallelLinear(
++            kv_lora_rank, heads * (nope + v_dim), bias=False
++        ),
++        cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
++        attn_backend=FlashSM120SparseBackend,
++        use_sparse=True,
++        topk_indices_buffer=torch.empty(64, topk, dtype=torch.int32, device="cuda"),
++        sinks=sinks,
++        prefix=prefix,
++    )
++    assert isinstance(layer.impl, FlashSM120Impl)
++    return layer.impl
++
++
++def _check_sink(heads: int, topk: int, num_tokens: int) -> None:
++    torch.manual_seed(0)
++    dev = torch.device("cuda")
++    num_blocks, block_size = 64, 64
++    kv = (torch.randn(num_blocks * block_size, 576, device=dev) / 10).clamp(-1, 1)
++    rows = _pack_fp8_ds_mla(kv.to(torch.bfloat16))
++    kv_ref = _unpack_fp8_ds_mla(rows)
++    q = (torch.randn(num_tokens, heads, 576, device=dev) / 10).clamp(-1, 1)
++    q = q.to(torch.bfloat16)
++    indices = torch.randint(
++        0, num_blocks * block_size, (num_tokens, topk), device=dev, dtype=torch.int32
++    )
++    indices[:, topk // 2 :] = -1
++    # Large enough to move the output well past the tolerance.
++    sinks = torch.randn(heads, device=dev) * 2.0 + 6.0
++
++    # One layer per shape, each under its own name in the forward context.
++    impl = _sm120_impl(heads, topk, sinks, f"sink.{heads}.{topk}.{num_tokens}")
++    out = impl._run_mqa_kernel(q, rows.view(num_blocks, block_size, 656), indices)
++
++    # Reference: softmax over the selected keys plus one sink logit per head.
++    keys = kv_ref[indices.clamp(min=0).long()]  # [t, k, 576]
++    logits = torch.einsum("thd,tkd->thk", q.float(), keys) * impl.scale
++    logits = logits.masked_fill((indices < 0)[:, None, :], float("-inf"))
++    sink_col = sinks[None, :, None].expand(num_tokens, heads, 1)
++    probs = torch.softmax(torch.cat([logits, sink_col], dim=-1), dim=-1)[..., :-1]
++    ref = torch.einsum("thk,tkd->thd", probs, keys[..., :512])
++    no_sink = torch.einsum("thk,tkd->thd", logits.softmax(-1), keys[..., :512])
++
++    shape = f"heads={heads} topk={topk} num_tokens={num_tokens}"
++    err = (out.float() - ref).abs().max().item()
++    assert err < 5e-3, shape
++    assert (out.float() - no_sink).abs().max().item() > 5 * err, shape
++
++
++@pytest.mark.skipif(
++    not current_platform.is_device_capability_family(120),
++    reason="FlashInfer SM120 sparse MLA kernel",
++)
++def test_sm120_flash_impl_applies_the_sink_on_gpu(
++    dist_init, default_vllm_config
++) -> None:
++    # One distributed setup for every shape: each dist_init costs about 40 s.
++    for heads, topk, num_tokens in itertools.product(
++        [4, 16, 64, 128], [512, 2048], [1, 32, 128]
++    ):
++        _check_sink(heads, topk, num_tokens)
+diff --git a/vllm/models/hy_v4/dfly_config.py b/vllm/models/hy_v4/dfly_config.py
+index ead9ddc3cd0f..b53352d4a03c 100644
+--- a/vllm/models/hy_v4/dfly_config.py
++++ b/vllm/models/hy_v4/dfly_config.py
+@@ -254,6 +254,9 @@ def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
+         checkpoint_quantized = target.quantization in ("fp8", "compressed-tensors")
+         if checkpoint_quantized:
+             _validate_dfly_quantization(target.model_arch_config.quantization_config)
++        elif target.quantization == "modelopt_fp4":
++            # ModelOpt NVFP4 target; its exclude list keeps the draft layers BF16
++            pass
+         elif target.quantization is not None:
+             from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+             from vllm.model_executor.layers.quantization.utils.quant_utils import (
+diff --git a/vllm/models/hy_v4/nvidia/attention.py b/vllm/models/hy_v4/nvidia/attention.py
+index 6e6bcf74d269..57c941e4cd13 100644
+--- a/vllm/models/hy_v4/nvidia/attention.py
++++ b/vllm/models/hy_v4/nvidia/attention.py
+@@ -594,6 +594,11 @@ def _resolve_sink_backend(
+ 
+         if selected_cls.supports_sink():
+             return selected_cls
++        if selected_cls.get_name() == "FLASHINFER_MLA_SPARSE_SM120":
++            # Capability 12: the same FlashInfer kernel takes a per-head sink.
++            from vllm.models.hy_v4_flash.nvidia.sm120 import FlashSM120SparseBackend
++
++            return FlashSM120SparseBackend
+ 
+         from .flashmla_sparse import HYV4FlashMLASparseBackend
+ 
+diff --git a/vllm/models/hy_v4_flash/common/model.py b/vllm/models/hy_v4_flash/common/model.py
+index 35981c54ab8d..b36fa43f893f 100644
+--- a/vllm/models/hy_v4_flash/common/model.py
++++ b/vllm/models/hy_v4_flash/common/model.py
+@@ -20,7 +20,7 @@
+ 
+ _EXPERT_WEIGHT = re.compile(
+     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
+-    r"(\.weight(?:_packed|_scale(?:_inv)?)?|_scale(?:_inv)?)?"
++    r"(\.weight(?:_packed|_scale(?:_inv|_2)?)?|\.input_scale|_scale(?:_inv)?)?"
+ )
+ 
+ 
+@@ -105,12 +105,23 @@ def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+                     if not 0 <= index < self.config.num_experts:
+                         raise ValueError(f"Expert index out of range: {name}")
+                     tensor = value[index] if expert_id is None else value
+-                    pieces = tensor.chunk(len(projections), dim=-2)
++                    # A per-tensor NVFP4 scale is a scalar: one projection takes it all
++                    pieces = (
++                        (tensor,)
++                        if len(projections) == 1
++                        else tensor.chunk(len(projections), dim=-2)
++                    )
+                     for projection, piece in zip(projections, pieces):
+                         param_name, mapped_expert, shard = expert_mapping[
+                             f"experts.{index}.{projection}."
+                         ]
+-                        target = f"{prefix}.{param_name}weight{suffix}"
++                        # ModelOpt NVFP4: weight_scale_2 and input_scale per expert
++                        leaf = (
++                            "input_scale"
++                            if suffix == ".input_scale"
++                            else f"weight{suffix}"
++                        )
++                        target = f"{prefix}.{param_name}{leaf}"
+                         if target not in parameters:
+                             raise ValueError(f"Unknown Flash expert weight: {name}")
+                         parameter = parameters[target]
+@@ -160,7 +171,7 @@ def verify_loaded_parts(self) -> None:
+             module_name, _, leaf = name.rpartition(".")
+             module = self.get_submodule(module_name)
+             expected: set[Any]
+-            if leaf.startswith(("w13_weight", "w2_weight")):
++            if leaf.startswith(("w13_", "w2_")):
+                 expert_map = module.expert_map_manager.expert_map
+                 local_ids = (
+                     range(self.config.num_experts)
+@@ -174,7 +185,19 @@ def verify_loaded_parts(self) -> None:
+             else:
+                 # Engram stacks one checkpoint tensor per parameter row.
+                 expected = set(range(getattr(module, leaf).shape[0]))
+-            if parts != expected:
++            # NVFP4 per-tensor scales (input_scale, weight_scale_2) also load for
++            # experts another expert-parallel rank owns.
++            per_tensor = leaf.endswith(("_input_scale", "_weight_scale_2"))
++            if (
++                leaf.startswith(("w13_", "w2_"))
++                and leaf.endswith("_input_scale")
++                and getattr(module.quant_method, "use_global_sf", False)
++            ):
++                # Global input scales: every expert's row feeds one amax reduction.
++                expected = {
++                    (i, s) for i in range(self.config.num_experts) for s in shards
++                }
++            if not (expected <= parts if per_tensor else parts == expected):
+                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
+ 
+ 
+diff --git a/vllm/models/hy_v4_flash/nvidia/attention.py b/vllm/models/hy_v4_flash/nvidia/attention.py
+index 4753109a293d..5c812c6ec746 100644
+--- a/vllm/models/hy_v4_flash/nvidia/attention.py
++++ b/vllm/models/hy_v4_flash/nvidia/attention.py
+@@ -24,6 +24,7 @@
+ from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
+ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
+ from vllm.platforms import current_platform
++from vllm.v1.attention.backend import AttentionBackend
+ 
+ from .compressed_indexer import FlashCompressedIndexer
+ from .swa import FlashSparseBackend, FlashSWABackend, FlashWindowIndexer
+@@ -78,10 +79,17 @@ def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
+         self.gated_mla = config.gated_mla
+         self.learnable_sink = config.learnable_sink
+         capability = current_platform.get_device_capability()
+-        if capability is None or capability.major not in (9, 10):
+-            raise NotImplementedError(
+-                "Flash MLA requires Hopper or Blackwell data-center GPUs"
+-            )
++        if capability is None or capability.major not in (9, 10, 12):
++            raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
++        sparse_backend: type[AttentionBackend]
++        swa_backend: type[AttentionBackend]
++        if capability.major == 12:
++            # RTX 50 / RTX PRO Blackwell and DGX Spark: FlashInfer's SM120 kernels
++            from .sm120 import FlashSM120SparseBackend, FlashSM120SWABackend
++
++            sparse_backend, swa_backend = FlashSM120SparseBackend, FlashSM120SWABackend
++        else:
++            sparse_backend, swa_backend = FlashSparseBackend, FlashSWABackend
+         if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
+             raise ValueError("Flash sparse MLA requires latent512 + rotary64 KV")
+         if (
+@@ -191,9 +199,7 @@ def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
+             use_sparse=True,
+             indexer=self.indexer,
+             topk_indices_buffer=self.indexer.topk_indices_buffer,
+-            attn_backend=FlashSWABackend
+-            if self.is_window_layer
+-            else FlashSparseBackend,
++            attn_backend=swa_backend if self.is_window_layer else sparse_backend,
+             sliding_window=config.sliding_window if self.is_window_layer else None,
+             sinks=self.learnable_sink_param,
+         )
+diff --git a/vllm/models/hy_v4_flash/nvidia/sm120.py b/vllm/models/hy_v4_flash/nvidia/sm120.py
+new file mode 100644
+index 000000000000..1917a744e073
+--- /dev/null
++++ b/vllm/models/hy_v4_flash/nvidia/sm120.py
+@@ -0,0 +1,112 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Hy4-flash sparse and sliding MLA through FlashInfer's SM120 kernels.
++
++Capability 12 (RTX 50, RTX PRO Blackwell, DGX Spark) has no FlashMLA. FlashInfer's
++SM120 sparse MLA decode kernel has the same layout Hy4-flash uses (latent 512 +
++rotary 64, packed fp8_ds_mla rows, top-k 512 and 2048) and takes a per-head sink;
++the shared `FLASHINFER_MLA_SPARSE_SM120` impl does not forward one.
++"""
++
++import torch
++
++from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
++    FlashInferMLASparseSM120Backend,
++    _get_workspace_buffer,
++)
++from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
++    FlashInferMLASparseSM120Impl,
++)
++
++_MIN_PREFILL_HEADS = 8
++
++
++class FlashSM120Impl(FlashInferMLASparseSM120Impl):
++    """SM120 impl that hands Hy4's per-head learnable sink to the kernel."""
++
++    def __init__(
++        self,
++        num_heads,
++        head_size,
++        scale,
++        num_kv_heads,
++        alibi_slopes,
++        sliding_window,
++        *args,
++        **mla_args,
++    ) -> None:
++        sinks = mla_args.pop("sinks", None)
++        # The causal window comes from FlashWindowIndexer's indices, not the kernel.
++        super().__init__(
++            num_heads, head_size, scale, num_kv_heads, alibi_slopes, None,
++            *args, **mla_args,
++        )  # fmt: skip
++        if sinks is not None and (
++            sinks.dtype != torch.float32 or tuple(sinks.shape) != (num_heads,)
++        ):
++            raise ValueError(
++                f"Flash SM120 sinks must be float32 ({num_heads},), got "
++                f"{sinks.dtype} {tuple(sinks.shape)}"
++            )
++        self.sinks = sinks
++
++    def _run_mqa_kernel(self, q, kv_cache, topk_indices_physical):
++        # FlashInfer's SM120 prefill has no instantiation below 8 heads (TP=8).
++        pad = max(0, _MIN_PREFILL_HEADS - self.num_heads)
++        sinks = self.sinks
++        if pad:
++            q = torch.cat([q, q.new_zeros(q.shape[0], pad, q.shape[2])], dim=1)
++            if sinks is not None:
++                sinks = torch.cat([sinks, sinks.new_zeros(pad)])
++        output = q.new_empty((q.shape[0], q.shape[1], self.kv_lora_rank))
++        if self._workspace_buffer is None:
++            self._workspace_buffer = _get_workspace_buffer(q.device)
++
++        from vllm.utils.flashinfer import (
++            flashinfer_trtllm_batch_decode_with_kv_cache_mla,
++        )
++
++        capacity = topk_indices_physical.shape[1]
++        out = flashinfer_trtllm_batch_decode_with_kv_cache_mla(
++            query=q.unsqueeze(1),
++            kv_cache=kv_cache.view(torch.uint8).unsqueeze(1),
++            workspace_buffer=self._workspace_buffer,
++            qk_nope_head_dim=self.qk_nope_head_dim,
++            kv_lora_rank=self.kv_lora_rank,
++            qk_rope_head_dim=self.qk_rope_head_dim,
++            block_tables=topk_indices_physical.unsqueeze(1),
++            seq_lens=None,
++            max_seq_len=capacity,
++            out=output.unsqueeze(1),
++            bmm1_scale=self.scale,
++            bmm2_scale=1.0,
++            sparse_mla_top_k=capacity,
++            kv_scale_format=self.kv_scale_format,
++            sinks=None if sinks is None else [sinks],
++        )
++        out = out.squeeze(1)
++        return out[:, : self.num_heads].contiguous() if pad else out
++
++
++class FlashSM120SparseBackend(FlashInferMLASparseSM120Backend):
++    @staticmethod
++    def get_impl_cls():
++        return FlashSM120Impl
++
++    @classmethod
++    def supports_sink(cls) -> bool:
++        return True
++
++    @classmethod
++    def supports_pcp(cls) -> bool:
++        return False
++
++    @classmethod
++    def supports_dcp(cls) -> bool:
++        return False
++
++
++class FlashSM120SWABackend(FlashSM120SparseBackend):
++    @classmethod
++    def supports_sliding_window(cls) -> bool:
++        return True

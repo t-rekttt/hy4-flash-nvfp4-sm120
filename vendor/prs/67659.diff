@@ -1,0 +1,398 @@
+diff --git a/.buildkite/test_areas/distributed.yaml b/.buildkite/test_areas/distributed.yaml
+index f18cf6b68f7f..99a2cbaf306d 100644
+--- a/.buildkite/test_areas/distributed.yaml
++++ b/.buildkite/test_areas/distributed.yaml
+@@ -570,6 +570,8 @@ steps:
+   - vllm/models/deepseek_v32/
+   - vllm/models/hy_v4/nvidia/attention.py
+   - vllm/models/hy_v4/nvidia/flashmla_sparse.py
++  - vllm/models/hy_v4/nvidia/model.py
++  - vllm/models/hy_v4/nvidia/moe.py
+   - vllm/models/common/ops/sequence_parallel.py
+   - vllm/model_executor/layers/attention/
+   - vllm/model_executor/models/deepseek_v2.py
+@@ -581,11 +583,13 @@ steps:
+   - vllm/config/attention.py
+   - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
+   - tests/models/hy_v4/test_shardq_sinks.py
++  - tests/models/hy_v4/test_sequence_parallel.py
+   commands:
+   - >-
+     pytest -v -s
+     tests/models/deepseek_v32/test_shardq_sequence_parallel.py
+     tests/models/hy_v4/test_shardq_sinks.py
++    tests/models/hy_v4/test_sequence_parallel.py
+ 
+ - label: ":nvidia: (H100) [Nightly] Distributed Features"
+   key: distributed-tests-2xh100-2xmi300
+diff --git a/tests/models/hy_v4/test_sequence_parallel.py b/tests/models/hy_v4/test_sequence_parallel.py
+new file mode 100644
+index 000000000000..5a93b9490b2c
+--- /dev/null
++++ b/tests/models/hy_v4/test_sequence_parallel.py
+@@ -0,0 +1,144 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from functools import partial
++
++import pytest
++
++from tests.models.utils import check_logprobs_close
++from vllm import SamplingParams
++from vllm.outputs import CompletionOutput
++from vllm.transformers_utils.configs.hy_v4 import HYV4Config
++
++
++def _keep_ihc_rows_replicated(worker):
++    worker.model_runner.model.model.ihc_sequence_parallel = False
++
++
++def _check_ihc_rows(worker, sequence_parallel):
++    from vllm.distributed import get_tensor_model_parallel_world_size
++    from vllm.forward_context import get_forward_context
++    from vllm.model_executor.layers.attention.sparse_mla_attention import (
++        SparseMLACommonMetadata,
++    )
++
++    model = worker.model_runner.model.model
++    world = get_tensor_model_parallel_world_size()
++    worker.ihc_token_rows = []
++    current_rows = 0
++    shardq_active = False
++
++    def begin_layer(module, args):
++        nonlocal current_rows, shardq_active
++        current_rows = args[0].shape[0]
++        metadata = get_forward_context().attn_metadata
++        assert isinstance(metadata, dict)
++        layer_metadata = metadata[module.self_attn.mla_attn.layer_name]
++        assert isinstance(layer_metadata, SparseMLACommonMetadata)
++        shardq_active = layer_metadata.shardq is not None
++
++    def check_rows(module, args):
++        expected = (
++            (current_rows + world - 1) // world
++            if sequence_parallel and current_rows >= 1024
++            else current_rows
++        )
++        assert args[0].shape[0] == expected, (
++            "iHC token rows",
++            current_rows,
++            expected,
++            args[0].shape[0],
++        )
++        worker.ihc_token_rows.append((current_rows, expected, shardq_active))
++
++    for layer in model.layers:
++        layer.register_forward_pre_hook(begin_layer)
++        layer.hc_attn_layer.hc_pre.register_forward_pre_hook(check_rows)
++        layer.hc_mlp_layer.hc_pre.register_forward_pre_hook(check_rows)
++
++
++@pytest.mark.parametrize("enforce_eager", [True, False])
++def test_ihc_shards_rows_and_preserves_generation(
++    vllm_runner, tmp_path, monkeypatch, enforce_eager
++):
++    """Shard iHC rows with and without ShardQ and preserve generation."""
++    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
++    config = HYV4Config(
++        vocab_size=1024,
++        hidden_size=256,
++        intermediate_size=512,
++        moe_intermediate_size=256,
++        num_hidden_layers=2,
++        num_attention_heads=32,
++        num_key_value_heads=32,
++        q_lora_rank=128,
++        n_routed_experts=4,
++        n_shared_experts=1,
++        num_experts_per_tok=2,
++        index_n_heads=32,
++        indexer_types=["full", "shared"],
++        layer_types=["deepseek_sparse_attention"] * 2,
++        max_position_embeddings=4096,
++        num_nextn_predict_layers=0,
++    )
++    config.architectures = ["HYV4ForCausalLM"]
++    config.save_pretrained(tmp_path)
++    prompts = [
++        {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (3073, 17, 3)
++    ]
++    sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
++    outputs: list[list[CompletionOutput]] = []
++    modes = [(False, False), (True, False), (True, True)]
++    for sequence_parallel, use_shardq in modes:
++        with vllm_runner(
++            str(tmp_path),
++            load_format="dummy",
++            skip_tokenizer_init=True,
++            tensor_parallel_size=2,
++            enable_expert_parallel=True,
++            dtype="bfloat16",
++            enforce_eager=enforce_eager,
++            max_model_len=4096,
++            max_num_batched_tokens=1025,
++            max_num_seqs=4,
++            enable_chunked_prefill=True,
++            enable_prefix_caching=True,
++            block_size=64,
++            kv_cache_dtype="fp8_ds_mla",
++            attention_config={
++                "backend": "FLASHMLA_SPARSE",
++                "sparse_mla_shard_q": use_shardq,
++                "sparse_mla_shard_q_min_tokens": 64,
++            },
++            gpu_memory_utilization=0.1,
++        ) as runner:
++            if not sequence_parallel:
++                runner.llm.collective_rpc(_keep_ihc_rows_replicated)
++            if enforce_eager:
++                runner.llm.collective_rpc(
++                    partial(_check_ihc_rows, sequence_parallel=sequence_parallel)
++                )
++            runs: list[CompletionOutput] = []
++            for batch in (prompts, prompts[:1]):
++                result = runner.llm.generate(batch, sampling, use_tqdm=False)
++                runs.extend(r.outputs[0] for r in result)
++            outputs.append(runs)
++            if enforce_eager:
++                observed = runner.llm.collective_rpc(
++                    lambda worker: worker.ihc_token_rows
++                )
++                assert all(
++                    any(
++                        (full > local) == sequence_parallel and shardq == use_shardq
++                        for full, local, shardq in rows
++                        if full >= 1024
++                    )
++                    for rows in observed
++                ), "iHC SP and attention ShardQ were not selected independently"
++    for (_, use_shardq), runs in zip(modes[1:], outputs[1:]):
++        check_logprobs_close(
++            outputs_0_lst=[(list(r.token_ids), r.text, r.logprobs) for r in outputs[0]],
++            outputs_1_lst=[(list(r.token_ids), r.text, r.logprobs) for r in runs],
++            name_0="replicated",
++            name_1=f"sequence-parallel, shardq={use_shardq}",
++        )
+diff --git a/vllm/models/hy_v4/nvidia/attention.py b/vllm/models/hy_v4/nvidia/attention.py
+index 60010958b537..f63ce6df2ce9 100644
+--- a/vllm/models/hy_v4/nvidia/attention.py
++++ b/vllm/models/hy_v4/nvidia/attention.py
+@@ -254,6 +254,7 @@ def __init__(
+         prefix: str = "",
+         topk_indices_buffer: torch.Tensor | None = None,
+         layer_idx: int = 0,
++        reduce_results: bool = True,
+     ) -> None:
+         super().__init__()
+         self.config = config
+@@ -368,6 +369,7 @@ def __init__(
+             bias=False,
+             quant_config=quant_config,
+             prefix=f"{prefix}.o_proj",
++            reduce_results=reduce_results,
+         )
+         self.rotary_emb = get_rope(
+             qk_rope_head_dim,
+diff --git a/vllm/models/hy_v4/nvidia/model.py b/vllm/models/hy_v4/nvidia/model.py
+index 4d00ed9d3820..73349416e3e8 100644
+--- a/vllm/models/hy_v4/nvidia/model.py
++++ b/vllm/models/hy_v4/nvidia/model.py
+@@ -32,9 +32,11 @@
+ from torch import nn
+ from transformers import PreTrainedConfig
+ 
++import vllm.envs as envs
+ from vllm.config import CacheConfig, VllmConfig
+ from vllm.distributed import (
+     get_pp_group,
++    tensor_model_parallel_all_reduce,
+ )
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
+@@ -59,6 +61,12 @@
+     maybe_prefix,
+     pp_topk_buffers,
+ )
++from vllm.models.common.ops.sequence_parallel import (
++    is_sequence_parallel_active,
++    sp_all_gather,
++    sp_reduce_scatter,
++    sp_shard,
++)
+ from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
+ 
+@@ -72,6 +80,9 @@
+ 
+ logger = init_logger(__name__)
+ 
++# Smallest step that shards the iHC rows; shorter ones keep them replicated.
++_IHC_SP_MIN_TOKENS = 1024
++
+ 
+ def _normalize_hyv4_config(config: PreTrainedConfig) -> PreTrainedConfig:
+     """Populate the aliases consumed by the shared MoE implementation."""
+@@ -99,11 +110,13 @@ def __init__(
+         quant_config: QuantizationConfig | None = None,
+         prefix: str = "",
+         topk_indices_buffer: torch.Tensor | None = None,
++        ihc_sequence_parallel: bool = False,
+     ) -> None:
+         super().__init__()
+         self.hidden_size = config.hidden_size
+         self.config = config
+         self.enable_ihc = getattr(config, "enable_ihc", False)
++        self.defer_reduction = ihc_sequence_parallel and self.enable_ihc
+         layer_idx = int(prefix.split(".")[-1])
+         self.layer_idx = layer_idx
+ 
+@@ -124,6 +137,7 @@ def __init__(
+             prefix=f"{prefix}.self_attn",
+             layer_idx=layer_idx,
+             topk_indices_buffer=topk_indices_buffer,
++            reduce_results=not self.defer_reduction,
+         )
+         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+         if config.mlp_layer_types[layer_idx] == "dense":
+@@ -133,11 +147,15 @@ def __init__(
+                 hidden_act=config.hidden_act,
+                 quant_config=quant_config,
+                 prefix=f"{prefix}.mlp",
++                reduce_results=not self.defer_reduction,
+             )
+             self.block_type = "feedforward"
+         else:
+             self.mlp = HYV4MoEFused(
+-                config=config, quant_config=quant_config, prefix=f"{prefix}.mlp"
++                config=config,
++                quant_config=quant_config,
++                prefix=f"{prefix}.mlp",
++                reduce_results=not self.defer_reduction,
+             )
+             self.block_type = "moe"
+         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+@@ -189,19 +207,37 @@ def _forward_ihc(
+         hidden_states: torch.Tensor,
+     ) -> tuple[torch.Tensor, None]:
+         """IHC forward: each sub-block reduces and re-scatters the channels."""
++        full_num_tokens = positions.shape[0]
++        use_ihc_sequence_parallel = hidden_states.shape[0] < full_num_tokens
+         hidden_states = self.hc_attn_layer.prepare_input(hidden_states)
+         hidden_states, post_gates, residual = self.hc_attn_layer.pre(hidden_states)
+         hidden_states = self.input_layernorm(hidden_states)
++        if use_ihc_sequence_parallel:
++            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+         hidden_states = self.self_attn(
+             positions=positions,
+             hidden_states=hidden_states,
+         )
++        if self.defer_reduction:
++            hidden_states = (
++                sp_reduce_scatter(hidden_states)
++                if use_ihc_sequence_parallel
++                else tensor_model_parallel_all_reduce(hidden_states)
++            )
+         hidden_states = self.hc_attn_layer.post(hidden_states, residual, post_gates)
+ 
+         hidden_states = self.hc_mlp_layer.prepare_input(hidden_states)
+         hidden_states, post_gates, residual = self.hc_mlp_layer.pre(hidden_states)
+         hidden_states = self.post_attention_layernorm(hidden_states)
++        if use_ihc_sequence_parallel:
++            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+         hidden_states = self.mlp(hidden_states)
++        if self.defer_reduction:
++            hidden_states = (
++                sp_reduce_scatter(hidden_states)
++                if use_ihc_sequence_parallel
++                else tensor_model_parallel_all_reduce(hidden_states)
++            )
+         hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)
+ 
+         # Under iHC the residual is carried inside hidden_states.
+@@ -235,6 +271,22 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         self.config = config
+         self.quant_config = quant_config
+         self.enable_ihc = getattr(config, "enable_ihc", False)
++        speculative_config = vllm_config.speculative_config
++        self.ihc_sequence_parallel = (
++            self.enable_ihc
++            and parallel_config.tensor_parallel_size > 1
++            and parallel_config.data_parallel_size == 1
++            and parallel_config.pipeline_parallel_size == 1
++            and parallel_config.prefill_context_parallel_size == 1
++            and parallel_config.decode_context_parallel_size == 1
++            and parallel_config.all2all_backend != "passthrough"
++            and vllm_config.lora_config is None
++            and not envs.VLLM_BATCH_INVARIANT
++            and (
++                speculative_config is None
++                or not speculative_config.uses_aux_hidden_states
++            )
++        )
+ 
+         if get_pp_group().is_first_rank or (
+             self.config.tie_word_embeddings and get_pp_group().is_last_rank
+@@ -254,6 +306,7 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+                 quant_config=quant_config,
+                 prefix=prefix,
+                 topk_indices_buffer=self.topk_indices_buffer,
++                ihc_sequence_parallel=self.ihc_sequence_parallel,
+             ),
+             prefix=f"{prefix}.layers",
+         )
+@@ -364,6 +417,10 @@ def forward(
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
++        full_num_tokens = positions.shape[0]
++        use_ihc_sequence_parallel = is_sequence_parallel_active(
++            self.ihc_sequence_parallel, full_num_tokens, _IHC_SP_MIN_TOKENS
++        )
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -379,6 +436,8 @@ def forward(
+             residual = None if self.enable_ihc else intermediate_tensors["residual"]
+             copy_pp_buffers(intermediate_tensors, self.pp_buffers)
+ 
++        if use_ihc_sequence_parallel:
++            hidden_states = sp_shard(hidden_states)
+         for layer in islice(self.layers, self.start_layer, self.end_layer):
+             hidden_states, residual = layer(positions, hidden_states, residual)
+ 
+@@ -398,7 +457,10 @@ def forward(
+         else:
+             hidden_states = hidden_states + residual
+ 
+-        return self.norm(hidden_states)
++        hidden_states = self.norm(hidden_states)
++        if use_ihc_sequence_parallel:
++            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
++        return hidden_states
+ 
+     def load_fused_expert_weights(
+         self,
+diff --git a/vllm/models/hy_v4/nvidia/moe.py b/vllm/models/hy_v4/nvidia/moe.py
+index 7978f611430f..be30565de920 100644
+--- a/vllm/models/hy_v4/nvidia/moe.py
++++ b/vllm/models/hy_v4/nvidia/moe.py
+@@ -91,6 +91,7 @@ def __init__(
+         quant_config: QuantizationConfig | None = None,
+         prefix: str = "",
+         enable_eplb: bool = False,
++        reduce_results: bool = True,
+     ):
+         super().__init__()
+         self.tp_size = get_tensor_model_parallel_world_size()
+@@ -167,7 +168,9 @@ def __init__(
+             e_score_correction_bias=self.expert_bias,
+             shared_experts=self.shared_experts,
+             swiglu_limit=moe_swiglu_limit,
++            reduce_results=reduce_results,
+         )
++        assert reduce_results or self.experts.moe_config.skip_final_all_reduce
+         self.prefix = prefix
+         if use_swiglu_clamp:
+             logger.debug_once(

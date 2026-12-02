@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# Alternative build: newer merged base 23b2463 + #68387 SM120 enabler + open NVFP4 kernel wins.
+# This base contains all five merged HY4 optimizations (#68770, #67490, #67659,
+# #69780, #68365). The older Dockerfile uses the HTS-validated 77766db image.
+ARG VLLM_BASE_IMAGE=vllm/vllm-openai:nightly-23b2463644a92119a98440afe64383e48120caa1
+ARG VLLM_ROOT=/usr/local/lib/python3.12/dist-packages/vllm
+
+FROM ${VLLM_BASE_IMAGE} AS patch-build
+ARG VLLM_ROOT
+WORKDIR /tmp/hy4-opt-build
+COPY apply_patch.py ./apply_patch.py
+COPY patches/0001-sm120-patched-linear-kernels.patch ./patches/
+COPY patches/0002-sm12x-cutedsl-nvfp4-decode.patch ./patches/
+COPY vendor/prs/68387.diff ./patches/sm120-enabler.diff
+RUN set -eu; \
+    for path in \
+      models/hy_v4_flash/nvidia/attention.py \
+      models/hy_v4/nvidia/attention.py \
+      models/hy_v4_flash/common/model.py \
+      models/hy_v4/dfly_config.py \
+      model_executor/kernels/linear/__init__.py \
+      model_executor/kernels/linear/nvfp4/flashinfer.py \
+      utils/flashinfer.py; do \
+      test -f "$VLLM_ROOT/$path" || { echo "missing $VLLM_ROOT/$path"; exit 1; }; \
+    done; \
+    python3 apply_patch.py patches/sm120-enabler.diff /usr/local/lib/python3.12/dist-packages 1; \
+    python3 apply_patch.py patches/0001-sm120-patched-linear-kernels.patch /usr/local/lib/python3.12/dist-packages 1; \
+    python3 apply_patch.py patches/0002-sm12x-cutedsl-nvfp4-decode.patch /usr/local/lib/python3.12/dist-packages 1; \
+    python3 -m py_compile \
+      "$VLLM_ROOT/models/hy_v4_flash/nvidia/attention.py" \
+      "$VLLM_ROOT/models/hy_v4_flash/nvidia/sm120.py" \
+      "$VLLM_ROOT/models/hy_v4/nvidia/attention.py" \
+      "$VLLM_ROOT/models/hy_v4_flash/common/model.py" \
+      "$VLLM_ROOT/models/hy_v4/dfly_config.py" \
+      "$VLLM_ROOT/model_executor/kernels/linear/__init__.py" \
+      "$VLLM_ROOT/model_executor/kernels/linear/nvfp4/flashinfer.py" \
+      "$VLLM_ROOT/utils/flashinfer.py"
+RUN python3 -c 'import importlib; modules=("vllm.models.hy_v4_flash.nvidia.attention", "vllm.models.hy_v4_flash.nvidia.sm120", "vllm.models.hy_v4.nvidia.attention", "vllm.models.hy_v4_flash.common.model", "vllm.models.hy_v4.dfly_config", "vllm.model_executor.kernels.linear", "vllm.model_executor.kernels.linear.nvfp4.flashinfer", "vllm.utils.flashinfer"); [importlib.import_module(module) for module in modules]'
+
+FROM ${VLLM_BASE_IMAGE} AS runtime
+ARG VLLM_ROOT
+COPY --from=patch-build ${VLLM_ROOT}/models/hy_v4_flash/nvidia/attention.py ${VLLM_ROOT}/models/hy_v4_flash/nvidia/attention.py
+COPY --from=patch-build ${VLLM_ROOT}/models/hy_v4_flash/nvidia/sm120.py ${VLLM_ROOT}/models/hy_v4_flash/nvidia/sm120.py
+COPY --from=patch-build ${VLLM_ROOT}/models/hy_v4/nvidia/attention.py ${VLLM_ROOT}/models/hy_v4/nvidia/attention.py
+COPY --from=patch-build ${VLLM_ROOT}/models/hy_v4_flash/common/model.py ${VLLM_ROOT}/models/hy_v4_flash/common/model.py
+COPY --from=patch-build ${VLLM_ROOT}/models/hy_v4/dfly_config.py ${VLLM_ROOT}/models/hy_v4/dfly_config.py
+COPY --from=patch-build ${VLLM_ROOT}/model_executor/kernels/linear/__init__.py ${VLLM_ROOT}/model_executor/kernels/linear/__init__.py
+COPY --from=patch-build ${VLLM_ROOT}/model_executor/kernels/linear/nvfp4/flashinfer.py ${VLLM_ROOT}/model_executor/kernels/linear/nvfp4/flashinfer.py
+COPY --from=patch-build ${VLLM_ROOT}/utils/flashinfer.py ${VLLM_ROOT}/utils/flashinfer.py
+ENV CUTE_DSL_ARCH=sm_120a \
+    VLLM_WORKER_MULTIPROC_METHOD=spawn
+COPY docker-entrypoint.sh /usr/local/bin/hy4-vllm-entrypoint
+RUN chmod 0555 /usr/local/bin/hy4-vllm-entrypoint
+ENTRYPOINT ["/usr/local/bin/hy4-vllm-entrypoint"]
